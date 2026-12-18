@@ -29,13 +29,23 @@ function github(changes = {}) {
       { workflow_id: 1, name: 'CI', path: '.github/workflows/ci.yml', head_branch: 'main', event: 'push', status: 'completed', conclusion: 'success', head_sha: COMMIT },
       { workflow_id: 1, name: 'CI', path: '.github/workflows/ci.yml', head_branch: 'main', event: 'push', status: 'completed', conclusion: 'failure', head_sha: 'd'.repeat(40) },
       { workflow_id: 2, name: 'Publish', path: '.github/workflows/publish.yml', head_branch: 'main', event: 'push', status: 'completed', conclusion: 'failure', head_sha: COMMIT },
+      // Shapes recorded from the real API: code scanning and Dependabot report
+      // "dynamic" runs that share one workflow_id and are not the project's CI.
+      { workflow_id: 3, name: 'Push on main', path: 'dynamic/github-code-scanning/codeql', head_branch: 'main', event: 'dynamic', status: 'completed', conclusion: 'success', head_sha: COMMIT },
+      { workflow_id: 4, name: 'github_actions in /. - Update #1', path: 'dynamic/dependabot/dependabot-updates', head_branch: 'main', event: 'dynamic', status: 'completed', conclusion: 'failure', head_sha: 'd'.repeat(40) },
     ] },
     [`${REPO}/rulesets?per_page=100&includes_parents=true`]: [
       { id: 7, name: 'Protect version tags', target: 'tag', enforcement: 'active' },
       { id: 8, name: 'Protect main', target: 'branch', enforcement: 'active' },
     ],
     [`${REPO}/rulesets/7`]: { id: 7, name: 'Protect version tags', target: 'tag', enforcement: 'active', conditions: { ref_name: { include: ['refs/tags/v*'], exclude: [] } }, rules: [{ type: 'deletion' }, { type: 'update' }] },
-    [`${REPO}/environments/npm`]: { name: 'npm', protection_rules: [{ type: 'required_reviewers', reviewers: [{ type: 'User', reviewer: { login: 'someone' } }] }] },
+    [`${REPO}/environments/npm`]: {
+      name: 'npm',
+      can_admins_bypass: true,
+      protection_rules: [{ type: 'required_reviewers', reviewers: [{ type: 'User', reviewer: { login: 'someone' } }] }, { type: 'branch_policy' }],
+      deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
+    },
+    [`${REPO}/environments/npm/deployment-branch-policies?per_page=100`]: { total_count: 1, branch_policies: [{ name: 'v*', type: 'tag' }] },
     [`${REPO}/rules/branches/main?per_page=100`]: [
       { type: 'pull_request', parameters: {} },
       { type: 'required_status_checks', parameters: { required_status_checks: [
@@ -95,7 +105,7 @@ async function run({ changes = {}, env = { GITHUB_TOKEN: 'test-token', PATH: '/u
   return { report, calls: io.calls };
 }
 const status = (report, id) => byId(report, id).status;
-const ONLINE = ['npm-version-unpublished', 'npm-latest-provenance', 'github-tag-absent', 'github-commit-on-default', 'github-ci-green', 'github-tag-ruleset', 'github-environment', 'github-required-checks'];
+const ONLINE = ['npm-version-unpublished', 'npm-latest-provenance', 'github-tag-absent', 'github-commit-on-default', 'github-ci-green', 'github-tag-ruleset', 'github-environment', 'github-environment-policy', 'github-required-checks'];
 
 test('a healthy package passes every online check through the REST API', async () => {
   const { report, calls } = await run();
@@ -111,7 +121,7 @@ test('the same answers through the gh CLI, without any GitHub fetch', async () =
   assert.deepEqual(report.checks.filter((check) => check.scope === 'online').map((check) => check.status), ONLINE.map(() => 'pass'));
   assert.deepEqual(calls.fetch.map((call) => call.url), ['https://registry.npmjs.org/@acme%2Fwidget']);
   const gh = calls.exec.filter((call) => call.file === 'gh');
-  assert.ok(gh.length >= 8);
+  assert.ok(gh.length >= 9);
   for (const call of gh) assert.deepEqual(call.args.slice(0, 5), ['api', '--hostname', 'github.com', '--method', 'GET']);
 });
 
@@ -188,6 +198,23 @@ test('github-ci-green: a failed, running or other-commit latest run is reported'
   assert.equal(status((await withRuns([{ ...base, event: 'pull_request', conclusion: 'failure' }, base])).report, 'github-ci-green'), 'pass');
 });
 
+test('github-ci-green: Dependabot and code-scanning runs are not CI, and the run for the tagged commit is the one judged', async () => {
+  const withRuns = (runs) => run({ api: github({ [`${REPO}/actions/runs?branch=main&per_page=40`]: { workflow_runs: runs } }) });
+  const ci = { workflow_id: 1, name: 'CI', path: '.github/workflows/ci.yml', head_branch: 'main', event: 'push', status: 'completed', conclusion: 'success', head_sha: COMMIT };
+  const dependabot = { workflow_id: 4, name: 'github_actions in /. - Update #1', path: 'dynamic/dependabot/dependabot-updates', head_branch: 'main', event: 'dynamic', status: 'completed', conclusion: 'success', head_sha: 'd'.repeat(40) };
+  const codeql = { workflow_id: 3, name: 'Scheduled', path: 'dynamic/github-code-scanning/codeql', head_branch: 'main', event: 'dynamic', status: 'completed', conclusion: 'failure', head_sha: 'd'.repeat(40) };
+  // Seen for real: the newest run on main was a Dependabot update for an older commit.
+  const mixed = await withRuns([dependabot, codeql, ci]);
+  assert.equal(status(mixed.report, 'github-ci-green'), 'pass');
+  assert.match(byId(mixed.report, 'github-ci-green').message, /The workflow run on main for ccccccc succeeded \(CI\)/);
+  // Only dynamic runs: there is no CI to judge.
+  assert.equal(status((await withRuns([dependabot, codeql])).report, 'github-ci-green'), 'warn');
+  // The commit to tag is one behind the tip: its own run counts, not the newer one.
+  const newer = { ...ci, head_sha: 'e'.repeat(40), conclusion: 'failure' };
+  assert.equal(status((await withRuns([newer, ci])).report, 'github-ci-green'), 'pass');
+  assert.equal(status((await withRuns([newer, { ...ci, conclusion: 'failure' }])).report, 'github-ci-green'), 'fail');
+});
+
 test('github-tag-ruleset: no ruleset, a partial one, or one for other tags warns', async () => {
   const list = `${REPO}/rulesets?per_page=100&includes_parents=true`;
   assert.equal(status((await run({ api: github({ [list]: [] }) })).report, 'github-tag-ruleset'), 'warn');
@@ -202,12 +229,35 @@ test('github-tag-ruleset: no ruleset, a partial one, or one for other tags warns
 test('github-environment: a missing environment or one without reviewers warns', async () => {
   assert.equal(status((await run({ api: github({ [`${REPO}/environments/npm`]: 404 }) })).report, 'github-environment'), 'warn');
   assert.equal(status((await run({ api: github({ [`${REPO}/environments/npm`]: { name: 'npm', protection_rules: [] } }) })).report, 'github-environment'), 'warn');
+  assert.equal(status((await run({ api: github({ [`${REPO}/environments/npm`]: 404 }) })).report, 'github-environment-policy'), 'skipped');
+});
+
+test('github-environment-policy: the tag must be allowed to deploy to the environment', async () => {
+  const environment = (policy) => ({ name: 'npm', protection_rules: [{ type: 'required_reviewers', reviewers: [{ type: 'User' }] }], deployment_branch_policy: policy });
+  const policies = `${REPO}/environments/npm/deployment-branch-policies?per_page=100`;
+  const custom = { protected_branches: false, custom_branch_policies: true };
+  const allowed = await run();
+  assert.match(byId(allowed.report, 'github-environment-policy').message, /allows tag "v\*", which matches v1\.2\.3/);
+  // No policy at all: anything can deploy.
+  assert.equal(status((await run({ api: github({ [`${REPO}/environments/npm`]: environment(null) }) })).report, 'github-environment-policy'), 'warn');
+  // Protected branches only: a tag-triggered job is rejected.
+  const branches = await run({ api: github({ [`${REPO}/environments/npm`]: environment({ protected_branches: true, custom_branch_policies: false }) }) });
+  assert.equal(status(branches.report, 'github-environment-policy'), 'fail');
+  assert.equal(branches.report.ok, false);
+  // A branch rule named v* and a tag rule for other tags do not allow v1.2.3.
+  const wrong = await run({ api: github({ [`${REPO}/environments/npm`]: environment(custom), [policies]: { total_count: 2, branch_policies: [{ name: 'v*', type: 'branch' }, { name: 'release-*', type: 'tag' }] } }) });
+  assert.equal(status(wrong.report, 'github-environment-policy'), 'fail');
+  assert.match(byId(wrong.report, 'github-environment-policy').message, /allows only branch "v\*", tag "release-\*"/);
+  assert.equal(status((await run({ api: github({ [policies]: 403 }) })).report, 'github-environment-policy'), 'skipped');
 });
 
 test('github-required-checks: a required check that no job reports fails', async () => {
-  const rules = (contexts) => ({ [`${REPO}/rules/branches/main?per_page=100`]: [{ type: 'required_status_checks', parameters: { required_status_checks: contexts.map((context) => ({ context, integration_id: 15368 })) } }] });
-  const removed = await run({ api: github(rules(['test (ubuntu-latest, Node 24)', 'test (ubuntu-latest, Node 18)', 'build'])) });
-  // "Node 18" still matches the matrix name pattern; only a missing job can be detected offline.
+  // Real ruleset entries carry only "context" unless a source app was chosen.
+  const rules = (contexts) => ({ [`${REPO}/rules/branches/main?per_page=100`]: [
+    { type: 'deletion', ruleset_source_type: 'Repository', parameters: null },
+    { type: 'required_status_checks', ruleset_source_type: 'Repository', parameters: { do_not_enforce_on_create: false, strict_required_status_checks_policy: false, required_status_checks: contexts.map((context) => ({ context })) } },
+  ] });
+  const removed = await run({ api: github(rules(['test (ubuntu-latest, Node 24)', 'lint', 'build'])) });
   const check = byId(removed.report, 'github-required-checks');
   assert.equal(check.status, 'fail');
   assert.deepEqual(check.findings.map((finding) => finding.message), ['"build" is required by a ruleset but no job in .github/workflows/ reports that name']);
@@ -218,6 +268,40 @@ test('github-required-checks: a required check that no job reports fails', async
   assert.match(byId(classic.report, 'github-required-checks').findings[0].message, /"gone" is required by a branch protection/);
   const none = await run({ api: github({ [`${REPO}/rules/branches/main?per_page=100`]: [] }) });
   assert.equal(status(none.report, 'github-required-checks'), 'warn');
+});
+
+test('github-required-checks: a matrix combination that was removed is caught', async () => {
+  const rules = (contexts) => ({ [`${REPO}/rules/branches/main?per_page=100`]: [{ type: 'required_status_checks', parameters: { required_status_checks: contexts.map((context) => ({ context })) } }] });
+  // The fixture matrix is ubuntu/windows x Node 24/26; Node 18 is gone.
+  const stale = await run({ api: github(rules(['test (ubuntu-latest, Node 24)', 'test (ubuntu-latest, Node 18)', 'test (macos-latest, Node 24)'])) });
+  const check = byId(stale.report, 'github-required-checks');
+  assert.equal(check.status, 'fail');
+  assert.equal(check.findings.length, 2);
+  assert.match(check.findings[0].message, /^"test \(ubuntu-latest, Node 18\)" is required by a ruleset, but the matrix of job "test" in \.github\/workflows\/ci\.yml no longer produces it \(it produces: test \(ubuntu-latest, Node 24\); test \(ubuntu-latest, Node 26\); test \(windows-latest, Node 24\); test \(windows-latest, Node 26\)\)$/);
+  // The matrix of a real sibling repository: one OS in the base, others only through include.
+  const workflow = `name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest]
+        node: ['22', '24', '26']
+        include:
+          - os: windows-latest
+            node: '22'
+          - os: macos-latest
+            node: '22'
+    runs-on: \${{ matrix.os }}
+    name: test (\${{ matrix.os }}, Node \${{ matrix.node }})
+    steps:
+      - run: npm test
+`;
+  const real = ['test (ubuntu-latest, Node 22)', 'test (ubuntu-latest, Node 24)', 'test (ubuntu-latest, Node 26)', 'test (macos-latest, Node 22)', 'test (windows-latest, Node 22)'];
+  const matching = await run({ changes: { '.github/workflows/ci.yml': workflow }, api: github(rules(real)) });
+  assert.equal(status(matching.report, 'github-required-checks'), 'pass');
+  const dropped = await run({ changes: { '.github/workflows/ci.yml': workflow }, api: github(rules([...real, 'test (windows-latest, Node 24)', 'test (ubuntu-latest, Node 20)'])) });
+  assert.deepEqual(byId(dropped.report, 'github-required-checks').findings.map((finding) => finding.message.split('"')[1]), ['test (windows-latest, Node 24)', 'test (ubuntu-latest, Node 20)']);
 });
 
 test('a repository that cannot be read skips the GitHub checks with the HTTP status', async () => {

@@ -188,17 +188,65 @@ export function storedTokens(workflows) {
   return findings;
 }
 
-// The check names GitHub reports for the jobs in these workflows. A matrix
-// job or a name built from an expression becomes a pattern.
+const MAX_COMBINATIONS = 1000;
+const isScalar = (value) => typeof value === 'string';
+const scalarMap = (value) => isMap(value) && Object.values(value).every(isScalar);
+
+// The combinations a `strategy.matrix` produces, following GitHub's rules for
+// `exclude` and `include`. Returns null when the matrix is an expression or
+// holds values this reader does not expand.
+export function matrixCombinations(matrix) {
+  if (!isMap(matrix)) return null;
+  const keys = Object.keys(matrix).filter((key) => key !== 'include' && key !== 'exclude');
+  for (const key of keys) if (!Array.isArray(matrix[key]) || !matrix[key].every(isScalar)) return null;
+  const include = matrix.include === undefined || matrix.include === null ? [] : matrix.include;
+  const exclude = matrix.exclude === undefined || matrix.exclude === null ? [] : matrix.exclude;
+  if (!Array.isArray(include) || !include.every(scalarMap) || !Array.isArray(exclude) || !exclude.every(scalarMap)) return null;
+  let originals = keys.length > 0 ? [{}] : [];
+  for (const key of keys) {
+    originals = originals.flatMap((combination) => matrix[key].map((value) => ({ ...combination, [key]: value })));
+    if (originals.length > MAX_COMBINATIONS) return null;
+  }
+  originals = originals.filter((combination) => !exclude.some((entry) => Object.entries(entry).every(([key, value]) => combination[key] === value)));
+  const extended = originals.map((base) => ({ base, extra: {} }));
+  const added = [];
+  for (const entry of include) {
+    // An include entry extends every original combination it does not
+    // contradict; if there is none, it becomes a combination of its own.
+    const overlap = keys.filter((key) => Object.hasOwn(entry, key));
+    const targets = extended.filter((combination) => overlap.every((key) => combination.base[key] === entry[key]));
+    if (targets.length === 0) { added.push({ ...entry }); continue; }
+    for (const target of targets) for (const [key, value] of Object.entries(entry)) if (!keys.includes(key)) target.extra[key] = value;
+  }
+  const all = [...extended.map((combination) => ({ ...combination.base, ...combination.extra })), ...added];
+  return all.length > MAX_COMBINATIONS ? null : all;
+}
+
+// The check names GitHub reports for the jobs in these workflows. A job whose
+// name is built from `matrix.*` values is expanded to the exact names its
+// matrix produces, so a required check for a combination that was removed no
+// longer matches. Where that is not possible the name becomes a pattern.
+// `loose` always matches any value in place of an expression.
 export function jobCheckNames(workflows) {
   const names = [];
   for (const workflow of workflows) {
     for (const [id, job] of jobsOf(workflow)) {
       const display = typeof job.name === 'string' && job.name !== '' ? job.name : id;
+      const matrix = isMap(job.strategy) ? job.strategy.matrix : undefined;
       let source = display.split(/\$\{\{.*?\}\}/).map(escapeRegExp).join('.*');
       if (typeof job.uses === 'string') source += ' / .+';
-      else if (!display.includes('${{') && isMap(job.strategy) && job.strategy.matrix !== undefined && job.strategy.matrix !== null) source += '(?: \\(.+\\))?';
-      names.push({ file: workflow.file, jobId: id, display, pattern: new RegExp(`^${source}$`) });
+      else if (!display.includes('${{') && matrix !== undefined && matrix !== null) source += '(?: \\(.+\\))?';
+      const loose = new RegExp(`^${source}$`);
+      let exact = null;
+      if (typeof job.uses !== 'string' && display.includes('${{')) {
+        const combinations = matrixCombinations(matrix);
+        if (combinations && combinations.length > 0) {
+          const rendered = combinations.map((combination) => display.replace(/\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}/g, (whole, key) => combination[key] ?? ''));
+          if (rendered.every((name) => !name.includes('${{'))) exact = [...new Set(rendered)];
+        }
+      }
+      const pattern = exact ? new RegExp(`^(?:${exact.map(escapeRegExp).join('|')})$`) : loose;
+      names.push({ file: workflow.file, jobId: id, display, pattern, loose, names: exact });
     }
   }
   return names;

@@ -136,7 +136,7 @@ async function checkRegistry(context, deps) {
   const versions = isMap(data.versions) ? data.versions : {};
   const checks = [];
   checks.push(Object.hasOwn(versions, pkg.version)
-    ? result('npm-version-unpublished', 'fail', publishedTitle, `${pkg.name}@${pkg.version} is already published; npm never accepts the same version twice.`)
+    ? result('npm-version-unpublished', 'fail', publishedTitle, `${pkg.name}@${pkg.version} is already published; npm never accepts the same version twice. Raise the version in package.json before tagging.`)
     : result('npm-version-unpublished', 'pass', publishedTitle, `${pkg.name}@${pkg.version} is not on the registry (${Object.keys(versions).length} other versions are).`));
   const latest = isMap(data['dist-tags']) && typeof data['dist-tags'].latest === 'string' ? data['dist-tags'].latest : null;
   if (!latest || !isMap(versions[latest])) checks.push(result('npm-latest-provenance', 'skipped', latestTitle, 'The registry reports no "latest" version.'));
@@ -179,6 +179,7 @@ const TITLES = {
   'github-ci-green': 'Latest CI on the default branch is green',
   'github-tag-ruleset': 'A ruleset protects version tags',
   'github-environment': 'The publish environment requires reviewers',
+  'github-environment-policy': 'The environment lets this tag deploy',
   'github-required-checks': 'Required status checks match workflow jobs',
 };
 
@@ -227,22 +228,28 @@ async function checkGitHub(context, deps) {
   const runs = await client.get(`${base}/actions/runs?branch=${encodeURIComponent(defaultBranch)}&per_page=40`);
   if (runs.status !== 200 || !isMap(runs.data) || !Array.isArray(runs.data.workflow_runs)) checks.push(result('github-ci-green', 'skipped', TITLES['github-ci-green'], unavailable(runs)));
   else {
+    // Only workflow files of this repository count. Dependabot and code
+    // scanning report "dynamic" runs that are not the project's CI.
+    const own = runs.data.workflow_runs.filter((run) => isMap(run) && run.head_branch === defaultBranch && run.event !== 'pull_request' && run.event !== 'pull_request_target'
+      && typeof run.path === 'string' && run.path.startsWith('.github/workflows/') && !(publishJob && run.path.split('@')[0] === publishJob.workflow.file));
+    // Per workflow: the run for the commit being tagged if there is one,
+    // else the newest (the API lists newest first).
     const latest = new Map();
-    for (const run of runs.data.workflow_runs) {
-      if (!isMap(run) || run.head_branch !== defaultBranch || run.event === 'pull_request' || run.event === 'pull_request_target') continue;
-      if (publishJob && typeof run.path === 'string' && run.path.split('@')[0] === publishJob.workflow.file) continue;
-      if (!latest.has(run.workflow_id)) latest.set(run.workflow_id, run);
+    for (const run of own) {
+      const chosen = latest.get(run.workflow_id);
+      if (!chosen || (commit.sha && chosen.head_sha !== commit.sha && run.head_sha === commit.sha)) latest.set(run.workflow_id, run);
     }
     const list = [...latest.values()];
-    const describe = (run) => ({ message: `${run.name ?? run.path ?? 'workflow'}: ${run.status === 'completed' ? run.conclusion : run.status} at ${short(run.head_sha ?? '')}` });
+    const describe = (run) => ({ message: `${run.name ?? run.path}: ${run.status === 'completed' ? run.conclusion : run.status} at ${short(run.head_sha ?? '')}` });
     const bad = list.filter((run) => run.status === 'completed' && !['success', 'skipped', 'neutral'].includes(run.conclusion));
     const running = list.filter((run) => run.status !== 'completed');
     const elsewhere = commit.sha ? list.filter((run) => run.head_sha !== commit.sha) : [];
-    if (list.length === 0) checks.push(result('github-ci-green', 'warn', TITLES['github-ci-green'], `No workflow runs found on ${defaultBranch}.`));
-    else if (bad.length > 0) checks.push(result('github-ci-green', 'fail', TITLES['github-ci-green'], `${bad.length} of ${list.length} latest workflow runs on ${defaultBranch} did not succeed.`, bad.map(describe)));
+    const of = commit.sha && elsewhere.length === 0 ? ` for ${short(commit.sha)}` : '';
+    if (list.length === 0) checks.push(result('github-ci-green', 'warn', TITLES['github-ci-green'], `No runs of this repository's workflows found on ${defaultBranch}.`));
+    else if (bad.length > 0) checks.push(result('github-ci-green', 'fail', TITLES['github-ci-green'], `${bad.length} of ${list.length} workflows on ${defaultBranch} did not succeed in their latest run${of}.`, bad.map(describe)));
     else if (running.length > 0) checks.push(result('github-ci-green', 'warn', TITLES['github-ci-green'], `${running.length} workflow runs on ${defaultBranch} have not finished.`, running.map(describe)));
-    else if (elsewhere.length > 0) checks.push(result('github-ci-green', 'warn', TITLES['github-ci-green'], `The latest runs on ${defaultBranch} succeeded, but for a different commit than ${short(commit.sha)}.`, elsewhere.map(describe)));
-    else checks.push(result('github-ci-green', 'pass', TITLES['github-ci-green'], `${list.length} latest workflow runs on ${defaultBranch} succeeded.`));
+    else if (elsewhere.length > 0) checks.push(result('github-ci-green', 'warn', TITLES['github-ci-green'], `The latest runs on ${defaultBranch} succeeded, but none of them is for ${short(commit.sha)}, the commit to tag.`, elsewhere.map(describe)));
+    else checks.push(result('github-ci-green', 'pass', TITLES['github-ci-green'], `${list.length === 1 ? 'The workflow run' : `All ${list.length} workflow runs`} on ${defaultBranch}${of} succeeded (${list.map((run) => run.name ?? run.path).join(', ')}).`));
   }
 
   // Tag ruleset
@@ -267,18 +274,46 @@ async function checkGitHub(context, deps) {
 
   // Environment
   const environment = publishJob?.environment ?? null;
-  if (!environment) checks.push(result('github-environment', 'skipped', TITLES['github-environment'], 'The publish workflow names no environment.'));
-  else if (environment.includes('${{')) checks.push(result('github-environment', 'skipped', TITLES['github-environment'], 'The environment name is an expression and cannot be resolved here.'));
-  else {
-    const response = await client.get(`${base}/environments/${encodeURIComponent(environment)}`);
-    if (response.status === 404) checks.push(result('github-environment', 'warn', TITLES['github-environment'], `Environment "${environment}" does not exist. GitHub creates it on the first run, with no protection rules.`));
-    else if (response.status !== 200 || !isMap(response.data)) checks.push(result('github-environment', 'skipped', TITLES['github-environment'], unavailable(response)));
-    else {
+  const policyTitle = TITLES['github-environment-policy'];
+  if (!environment) {
+    checks.push(result('github-environment', 'skipped', TITLES['github-environment'], 'The publish workflow names no environment.'));
+    checks.push(result('github-environment-policy', 'skipped', policyTitle, 'The publish workflow names no environment.'));
+  } else if (environment.includes('${{')) {
+    checks.push(result('github-environment', 'skipped', TITLES['github-environment'], 'The environment name is an expression and cannot be resolved here.'));
+    checks.push(result('github-environment-policy', 'skipped', policyTitle, 'The environment name is an expression and cannot be resolved here.'));
+  } else {
+    const environmentPath = `${base}/environments/${encodeURIComponent(environment)}`;
+    const response = await client.get(environmentPath);
+    if (response.status === 404) {
+      checks.push(result('github-environment', 'warn', TITLES['github-environment'], `Environment "${environment}" does not exist. GitHub creates it on the first run, with no protection rules.`));
+      checks.push(result('github-environment-policy', 'skipped', policyTitle, `Environment "${environment}" does not exist.`));
+    } else if (response.status !== 200 || !isMap(response.data)) {
+      checks.push(result('github-environment', 'skipped', TITLES['github-environment'], unavailable(response)));
+      checks.push(result('github-environment-policy', 'skipped', policyTitle, unavailable(response)));
+    } else {
       const rules = Array.isArray(response.data.protection_rules) ? response.data.protection_rules : [];
       const reviewers = rules.filter((rule) => isMap(rule) && rule.type === 'required_reviewers').flatMap((rule) => (Array.isArray(rule.reviewers) ? rule.reviewers : []));
       checks.push(reviewers.length > 0
         ? result('github-environment', 'pass', TITLES['github-environment'], `Environment "${environment}" needs approval from ${reviewers.length} required reviewer${reviewers.length === 1 ? '' : 's'} before a publish runs.`)
         : result('github-environment', 'warn', TITLES['github-environment'], `Environment "${environment}" exists but has no required reviewers, so a pushed tag publishes without anyone approving.`));
+
+      // Which refs may deploy to the environment. A policy that leaves the
+      // tag out makes GitHub reject the publish job before it starts.
+      const policy = response.data.deployment_branch_policy;
+      if (!isMap(policy)) checks.push(result('github-environment-policy', 'warn', policyTitle, `Environment "${environment}" accepts deployments from any branch or tag. Limit it to the release tags (for example a tag rule "v*").`));
+      else if (policy.custom_branch_policies !== true) checks.push(result('github-environment-policy', 'fail', policyTitle, `Environment "${environment}" only accepts deployments from protected branches, so the job started by tag ${tag} is rejected. Add a tag rule such as "v*".`));
+      else {
+        const listed = await client.get(`${environmentPath}/deployment-branch-policies?per_page=100`);
+        if (listed.status !== 200 || !isMap(listed.data) || !Array.isArray(listed.data.branch_policies)) checks.push(result('github-environment-policy', 'skipped', policyTitle, unavailable(listed)));
+        else {
+          const entries = listed.data.branch_policies.filter((entry) => isMap(entry) && typeof entry.name === 'string');
+          const allowing = entries.find((entry) => entry.type === 'tag' && refMatches(entry.name, tag, defaultBranch));
+          const describeEntry = (entry) => `${entry.type === 'tag' ? 'tag' : 'branch'} "${entry.name}"`;
+          checks.push(allowing
+            ? result('github-environment-policy', 'pass', policyTitle, `Environment "${environment}" allows ${describeEntry(allowing)}, which matches ${tag}.`)
+            : result('github-environment-policy', 'fail', policyTitle, `Environment "${environment}" allows only ${entries.map(describeEntry).join(', ') || 'nothing'}; tag ${tag} matches none of them, so the publish job is rejected.`));
+        }
+      }
     }
   }
 
@@ -312,7 +347,11 @@ async function checkGitHub(context, deps) {
     let external = 0;
     for (const [name, info] of required) {
       if (info.external) { external += 1; continue; }
-      if (!names.some((job) => job.pattern.test(name))) missing.push({ message: `"${name}" is required by a ${info.source} but no job in .github/workflows/ reports that name` });
+      if (names.some((job) => job.pattern.test(name))) continue;
+      const stale = names.find((job) => job.names && job.loose.test(name));
+      missing.push({ message: stale
+        ? `"${name}" is required by a ${info.source}, but the matrix of job "${stale.jobId}" in ${stale.file} no longer produces it (it produces: ${stale.names.join('; ')})`
+        : `"${name}" is required by a ${info.source} but no job in .github/workflows/ reports that name` });
     }
     const note = `${external > 0 ? ` ${external} belong to another app and were not compared.` : ''}${unparsed > 0 ? ` ${unparsed} workflow files could not be parsed, so their jobs are unknown.` : ''}`;
     checks.push(missing.length > 0

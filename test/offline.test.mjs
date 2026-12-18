@@ -244,3 +244,10 @@ test('repository strings are escaped in the report', async () => {
   assert.ok(!/[\u202E\u200B\u001B]/.test(serialised));
   assert.equal(report.trustedPublisher.environment, 'npm\\u{202E}\\u{200B}\\u{1B}[31m');
 });
+
+test('this repository pins the same setup-node commit in both workflows', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const pins = await Promise.all(['ci.yml', 'publish.yml'].map(async (name) => /uses: actions\/setup-node@([0-9a-f]{40})/.exec(await readFile(new URL(`../.github/workflows/${name}`, import.meta.url), 'utf8'))?.[1]));
+  assert.ok(pins[0]);
+  assert.equal(pins[0], pins[1]);
+});

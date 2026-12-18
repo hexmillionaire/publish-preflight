@@ -98,16 +98,17 @@ Every request is a `GET`. The npm registry is asked without credentials. GitHub 
 | `npm-latest-provenance` | reports the current `latest` and whether it has `dist.attestations` | warn; also warns when this version is lower than `latest` |
 | `github-tag-absent` | the tag does not already exist on GitHub | fail |
 | `github-commit-on-default` | the commit to tag (the local tag if it exists, else `HEAD`) is on the default branch | fail |
-| `github-ci-green` | the latest run of each workflow on the default branch succeeded | fail; warn if still running, or if the runs are for another commit |
+| `github-ci-green` | for each workflow file of the repository, the run on the default branch for the commit to tag (else the newest run) succeeded. Dependabot and code-scanning runs are not counted | fail; warn if still running, or if no run is for that commit |
 | `github-tag-ruleset` | an active tag ruleset that applies to this tag blocks deletion and updates | warn |
 | `github-environment` | the workflow's environment exists and has required reviewers | warn |
-| `github-required-checks` | every required status check on the default branch (rulesets and classic branch protection) matches the name of a job in `.github/workflows/`. This catches rules that still require a job that was renamed or removed | fail; warn if nothing is required |
+| `github-environment-policy` | the environment's deployment rules allow this tag (for example a tag rule `v*`) | fail if the tag is not allowed, because GitHub then rejects the publish job; warn if any branch or tag may deploy |
+| `github-required-checks` | every required status check on the default branch (rulesets and classic branch protection) matches the name of a job in `.github/workflows/`. This catches rules that still require a job, or a matrix combination, that was renamed or removed | fail; warn if nothing is required |
 
 ### What cannot be checked
 
 npm has no API to read a package's Trusted Publisher settings, so no tool can confirm them. The report always ends with the values that must be entered on npmjs.com (package → Settings → Trusted Publisher), taken from this repository: owner, repository, workflow filename and environment. "Allow npm publish" must be ticked when the workflow runs `npm publish` directly. If the entry is missing or differs in any field, `npm publish` fails with `E404`. An entry that no publish has used expires about 48 hours after it was created.
 
-Matrix jobs are matched by name pattern, not by expanding the matrix: a rule that requires `test (ubuntu-latest, Node 18)` still matches a job named `test (${{ matrix.os }}, Node ${{ matrix.node }})` after Node 18 was dropped from the matrix. A required check whose job no longer exists at all is caught.
+A job named from matrix values, such as `test (${{ matrix.os }}, Node ${{ matrix.node }})`, is expanded to the exact names its matrix produces (`include` and `exclude` are applied), so a rule that still requires `test (ubuntu-latest, Node 18)` fails once Node 18 has left the matrix. A matrix that is an expression (`fromJSON(...)`), a name that uses other expressions, and a matrix job without a `name` cannot be expanded and are matched by pattern instead.
 
 ## JSON output
 

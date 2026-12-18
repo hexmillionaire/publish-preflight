@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { filterPatternToRegExp, jobCheckNames, matchesFilter, tagTrigger } from '../src/workflows.mjs';
+import { filterPatternToRegExp, jobCheckNames, matchesFilter, matrixCombinations, tagTrigger } from '../src/workflows.mjs';
 import { parseYaml } from '../src/yaml.mjs';
 
 const plain = (value) => JSON.parse(JSON.stringify(value));
@@ -136,4 +136,48 @@ test('jobCheckNames covers plain, named, matrix and reusable jobs', () => {
   assert.deepEqual(matches('test (ubuntu-latest)'), []);
   assert.deepEqual(matches('reused / build'), ['reused']);
   assert.deepEqual(matches('plain (24)'), []);
+});
+
+test('matrixCombinations follows include and exclude', () => {
+  const matrix = (yaml) => matrixCombinations(parseYaml(yaml).matrix);
+  const names = (yaml) => matrix(yaml).map((entry) => Object.entries(entry).map(([key, value]) => `${key}=${value}`).join(','));
+  assert.deepEqual(names('matrix:\n  os: [a, b]\n  node: [1, 2]\n'), ['os=a,node=1', 'os=a,node=2', 'os=b,node=1', 'os=b,node=2']);
+  assert.deepEqual(names('matrix:\n  os: [a, b]\n  node: [1, 2]\n  exclude:\n    - os: b\n      node: 1\n'), ['os=a,node=1', 'os=a,node=2', 'os=b,node=2']);
+  // An include that contradicts every combination becomes its own; one that fits extends.
+  assert.deepEqual(names('matrix:\n  os: [a]\n  node: [1, 2]\n  include:\n    - os: c\n      node: 1\n    - node: 2\n      flag: x\n    - color: green\n'), ['os=a,node=1,color=green', 'os=a,node=2,flag=x,color=green', 'os=c,node=1']);
+  assert.deepEqual(names('matrix:\n  include:\n    - os: a\n    - os: b\n'), ['os=a', 'os=b']);
+  // Expressions and nested values are not expanded.
+  assert.equal(matrix('matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}\n'), null);
+  assert.equal(matrix('matrix:\n  os: ${{ fromJSON(inputs.os) }}\n'), null);
+  assert.equal(matrix('matrix:\n  target:\n    - { os: a, arch: x }\n'), null);
+});
+
+test('jobCheckNames expands a templated name to the exact matrix names', () => {
+  const doc = parseYaml(`jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest]
+        node: ['22', '24']
+    name: test (\${{ matrix.os }}, Node \${{ matrix.node }})
+  dynamic:
+    strategy:
+      matrix: \${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: build \${{ matrix.target }}
+  mixed:
+    strategy:
+      matrix:
+        node: ['24']
+    name: \${{ github.event_name }} on \${{ matrix.node }}
+`);
+  const [expanded, dynamic, mixed] = jobCheckNames([{ file: 'ci.yml', doc }]);
+  assert.deepEqual(expanded.names, ['test (ubuntu-latest, Node 22)', 'test (ubuntu-latest, Node 24)']);
+  assert.ok(expanded.pattern.test('test (ubuntu-latest, Node 24)'));
+  assert.ok(!expanded.pattern.test('test (ubuntu-latest, Node 18)'));
+  assert.ok(expanded.loose.test('test (ubuntu-latest, Node 18)'));
+  // Not expandable: fall back to a pattern rather than report a false failure.
+  assert.equal(dynamic.names, null);
+  assert.ok(dynamic.pattern.test('build linux-x64'));
+  assert.equal(mixed.names, null);
+  assert.ok(mixed.pattern.test('push on 24'));
 });
