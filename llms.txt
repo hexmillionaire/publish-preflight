@@ -1,0 +1,20 @@
+# publish-preflight
+
+> Zero-dependency CLI and ESM library (`@hexmillionaire/publish-preflight`, Node 24.8+) to run before pushing an npm release tag. It checks whether the release will publish from a tag-triggered GitHub Actions workflow with npm trusted publishing and provenance, and whether the release path is locked down. Read-only: it never writes to the repository and never runs anything from it.
+
+Quick use:
+
+- `npx -y @hexmillionaire/publish-preflight@0.1.0 [directory]` runs the offline checks on the package in `directory` (default: current directory).
+- `--tag vX.Y.Z` is the tag you intend to push; the default is `v` + `package.json` version.
+- `--online` adds read-only checks against registry.npmjs.org and GitHub (through `gh` if signed in, else `GITHUB_TOKEN`, else those checks are `skipped`).
+- `--json` prints `{ schemaVersion: 1, package, tag, online, ok, summary, checks[], trustedPublisher }`. Each check has `id`, `scope` (`offline`/`online`), `status` (`fail`/`warn`/`pass`/`skipped`), `title`, `message`, `findings[]` (`file`, `line`, `message`).
+- Exit codes: 0 no check failed; 1 a check failed; 2 usage or I/O error.
+- Offline check ids: `package-publishable`, `tag-version`, `changelog-section`, `changelog-unreleased`, `version-pins`, `workflow-publish`, `workflow-tag-trigger`, `workflow-id-token`, `workflow-environment`, `workflow-provenance`, `workflow-no-token`, `actions-pinned`, `lockfile`, `vendor-hashes`, `vendor-source-pinned`, `package-files`, `publish-access`, `engines-node`, `files-readable`.
+- Online check ids: `npm-version-unpublished`, `npm-latest-provenance`, `github-tag-absent`, `github-commit-on-default`, `github-ci-green`, `github-tag-ruleset`, `github-environment`, `github-required-checks`.
+- npm's Trusted Publisher settings cannot be read by any API. `trustedPublisher` lists the values that must match on npmjs.com (owner, repository, workflow filename, environment, "Allow npm publish"); `verifiable` is always `false`.
+- Library: `import { runPreflight, formatText } from '@hexmillionaire/publish-preflight'`; `await runPreflight({ root, tag, online })` returns the JSON report.
+
+## Docs
+
+- [README](https://github.com/hexmillionaire/publish-preflight/blob/main/README.md): every check, JSON format, limits
+- [Security](https://github.com/hexmillionaire/publish-preflight/blob/main/SECURITY.md)

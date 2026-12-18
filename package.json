@@ -1,0 +1,17 @@
+{
+  "name": "@hexmillionaire/publish-preflight",
+  "version": "0.1.0",
+  "description": "Check an npm package before you push its release tag: version pins, changelog, the trusted-publishing workflow, SHA-pinned actions, vendored hashes, and (opt-in) the npm registry and GitHub rulesets. Zero dependencies.",
+  "type": "module",
+  "bin": { "publish-preflight": "bin/publish-preflight.mjs" },
+  "exports": { ".": "./src/index.mjs" },
+  "files": ["src", "bin", "README.md", "llms.txt", "LICENSE", "CHANGELOG.md", "SECURITY.md"],
+  "scripts": { "test": "node --test", "test:package": "node scripts/package-smoke.mjs" },
+  "engines": { "node": ">=24.8.0" },
+  "repository": { "type": "git", "url": "git+https://github.com/hexmillionaire/publish-preflight.git" },
+  "homepage": "https://github.com/hexmillionaire/publish-preflight#readme",
+  "bugs": { "url": "https://github.com/hexmillionaire/publish-preflight/issues" },
+  "license": "MIT",
+  "keywords": ["npm", "publish", "release", "preflight", "trusted-publishing", "provenance", "oidc", "github-actions", "changelog", "version", "supply-chain", "cli", "claude-code", "codex"],
+  "publishConfig": { "access": "public" }
+}
